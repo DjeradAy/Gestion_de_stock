@@ -2,3 +2,7 @@
 dist/
 .env
 .env.*
+
+data/
+*.sqlite
+*.sqlite-journal

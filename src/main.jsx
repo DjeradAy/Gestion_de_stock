@@ -1,200 +1,239 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createProduct, dayOf, inventoryMovement, labels, loadData, saleBatch, storageKey, summarize } from './stock.js';
+import { labels, summarize } from './stock.js';
 import './style.css';
 
 const euros = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' });
+const numbers = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 3 });
 const money = cents => euros.format(cents / 100);
-const dateLabel = date => new Intl.DateTimeFormat('fr-FR', { dateStyle: 'full' }).format(date);
-const timeLabel = date => new Intl.DateTimeFormat('fr-FR', { timeStyle: 'short' }).format(new Date(date));
-const tabs = ['Stock', 'Ventes', 'Bilan'];
+const tabs = ['Stock', 'Réception', 'Sortie boutique', 'Ventes', 'Historique'];
+const collator = new Intl.Collator('fr', { sensitivity: 'base' });
+const timeLabel = new Intl.DateTimeFormat('fr-FR', { timeStyle: 'short', timeZone: 'Europe/Paris' });
+
+function formatQuantity(value, product) {
+  const unit = product?.unit ?? 'pièce';
+  return numbers.format(value / (unit === 'pièce' ? 1 : 1000)) + ' ' + unit;
+}
+
+async function request(body) {
+  const response = await fetch('/api/stock', body ? {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  } : { cache: 'no-store' });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error ?? 'Le serveur n’a pas traité la demande.');
+  return result;
+}
 
 function App() {
-  const [data, setData] = useState(loadData);
+  const [data, setData] = useState(null);
   const [tab, setTab] = useState('Stock');
-  const [now, setNow] = useState(() => new Date());
   const [message, setMessage] = useState(null);
-  const day = dayOf(now);
-  const summary = summarize(data, day);
-  const low = data.products.filter(product => (summary.quantities.get(product.id) ?? 0) <= product.threshold).length;
+  const [busy, setBusy] = useState(false);
+  const locked = useRef(false);
+  const retry = useRef(null);
 
-  useEffect(() => {
-    const tick = setInterval(() => setNow(new Date()), 15000);
-    const sync = event => {
-      if (event.key === storageKey && event.newValue) setData(JSON.parse(event.newValue));
-    };
-    window.addEventListener('storage', sync);
-    return () => {
-      clearInterval(tick);
-      window.removeEventListener('storage', sync);
-    };
-  }, []);
-
-  function save(update, success) {
+  async function refresh() {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy(true);
     try {
-      const next = update(localStorage.getItem(storageKey) ? loadData() : data);
-      localStorage.setItem(storageKey, JSON.stringify(next));
-      setData(next);
-      setNow(new Date());
-      setMessage({ text: success });
-      return true;
+      setData(await request());
+      setMessage(null);
     } catch (error) {
-      setMessage({ text: error.message, error: true });
-      return false;
+      setMessage({ error: true, text: error.message });
+    } finally {
+      locked.current = false;
+      setBusy(false);
     }
   }
 
+  useEffect(() => { refresh(); }, []);
+
+  async function save(action, payload, text) {
+    if (locked.current) return false;
+    locked.current = true;
+    setBusy(true);
+    const signature = JSON.stringify({ action, payload });
+    try {
+      if (retry.current?.signature !== signature) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        const token = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+        retry.current = { signature, token };
+      }
+      setData(await request({ action, payload, token: retry.current.token }));
+      retry.current = null;
+      setMessage({ text });
+      return true;
+    } catch (error) {
+      setMessage({ error: true, text: 'Saisie non confirmée. ' + error.message });
+      return false;
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
+  }
+
+  const products = data ? [...data.products].sort((a, b) => collator.compare(a.name, b.name)) : [];
+  const summary = data && summarize(data, data.today);
   return <>
-    <header className="site-header">
-      <div className="shell header-inner">
-        <div className="brand"><span className="brand-icon" aria-hidden="true">✦</span><span>Le Fournil<small>Gestion de stock</small></span></div>
-        <nav aria-label="Navigation principale">
-          {tabs.map(item => <button key={item} aria-current={tab === item ? 'page' : undefined}
-            onClick={() => { setTab(item); setMessage(null); }}>{item}</button>)}
-        </nav>
-      </div>
-    </header>
+    <header className="site-header"><div className="shell header-inner">
+      <div className="brand"><span className="brand-icon" aria-hidden="true">✦</span><span>Le Fournil<small>Gestion de stock</small></span></div>
+      <nav aria-label="Navigation principale">{tabs.map(item =>
+        <button key={item} disabled={busy} aria-current={tab === item ? 'page' : undefined}
+          onClick={() => { setTab(item); setMessage(null); }}>{item}</button>
+      )}</nav>
+    </div></header>
     <main className="shell">
-      <div className="heading">
-        <div><p className="date">{dateLabel(now)}</p><h1>{{ Stock: 'Stock disponible', Ventes: 'Enregistrer des ventes', Bilan: 'Bilan des ventes' }[tab]}</h1></div>
-        {tab === 'Stock' && <button className="primary" onClick={() => { setTab('Ventes'); setMessage(null); }}>Enregistrer des ventes</button>}
-      </div>
-      {data.demo && <div className="demo">
-        <span>Produits et stock de démonstration</span>
-        <button className="text-button" onClick={() => {
-          if (window.confirm('Effacer les données actuelles et démarrer avec un stock vide ?')) {
-            save(() => ({ products: [], movements: [], demo: false }), 'Stock vide prêt à configurer.');
-          }
-        }}>Démarrer à vide</button>
-      </div>}
+      <div className="heading"><h1>{tab}</h1><button disabled={busy} onClick={refresh}>Actualiser</button></div>
       {message && <p className={message.error ? 'notice error' : 'notice'} role={message.error ? 'alert' : 'status'}>{message.text}</p>}
-      {tab === 'Stock' && <Stock data={data} summary={summary} low={low} save={save} />}
-      {tab === 'Ventes' && <Sales key={day} data={data} summary={summary} save={save} />}
-      {tab === 'Bilan' && <Report data={data} today={day} />}
+      {!data && busy && <p role="status">Chargement du stock…</p>}
+      {data && <fieldset className="screen" disabled={busy}>
+        {tab === 'Stock' && <Stock products={products} summary={summary} save={save} />}
+        {tab === 'Réception' && <Batch key="receipt" action="reception" products={products} summary={summary} save={save} day={data.today} />}
+        {tab === 'Sortie boutique' && <Batch key="transfer" action="transfer" products={products} summary={summary} save={save} day={data.today} />}
+        {tab === 'Ventes' && <Batch key={'sales-' + data.today} action="sale" products={products.filter(product => product.price !== null)}
+          summary={summary} save={save} day={data.today} />}
+        {tab === 'Historique' && <History data={data} />}
+      </fieldset>}
     </main>
   </>;
 }
 
-function Metrics({ items }) {
-  return <div className="metrics">{items.map(([label, value]) =>
-    <div className="metric" key={label}><span>{label}</span><strong>{value}</strong></div>
-  )}</div>;
+function Search({ value, setValue }) {
+  return <input type="search" aria-label="Rechercher un article" placeholder="Rechercher un article" value={value}
+    onChange={event => setValue(event.target.value)} />;
 }
 
-function Stock({ data, summary, low, save }) {
-  const [filter, setFilter] = useState('');
+function matches(product, search) {
+  const normalize = value => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+  return normalize(product.name).includes(normalize(search.trim()));
+}
+
+function Stock({ products, summary, save }) {
+  const [search, setSearch] = useState('');
   const [form, setForm] = useState(null);
-  const visible = data.products.filter(product => product.name.toLowerCase().includes(filter.trim().toLowerCase()));
-  return <>
-    <Metrics items={[['Références', data.products.length], ['Stocks bas ou épuisés', low], ['Ventes aujourd’hui', money(summary.revenue)]]} />
-    <section className="panel">
-      <div className="toolbar">
-        <h2>Produits</h2>
-        <input type="search" aria-label="Rechercher un produit" placeholder="Rechercher un produit" value={filter} onChange={event => setFilter(event.target.value)} />
-        <button onClick={() => setForm({ type: 'product' })}>Ajouter un produit</button>
-      </div>
-      {form?.type === 'product' && <form className="inline-form" onSubmit={event => {
-        event.preventDefault();
-        const fields = Object.fromEntries(new FormData(event.currentTarget));
-        if (save(state => createProduct(state, fields), 'Produit ajouté.')) setForm(null);
-      }}>
-        <label>Nom<input name="name" required maxLength="80" /></label>
-        <label>Prix de vente (€)<input name="price" inputMode="decimal" placeholder="1,20" required /></label>
-        <label>Seuil d’alerte<input name="threshold" type="number" min="0" max="999999" defaultValue="5" required /></label>
-        <button className="primary">Ajouter</button><button type="button" onClick={() => setForm(null)}>Annuler</button>
-      </form>}
-      {form?.type === 'movement' && <MovementForm key={form.product.id} product={form.product} save={save} close={() => setForm(null)} />}
-      {visible.length ? <div className="table-wrap"><table>
-        <thead><tr><th>Produit</th><th>Prix</th><th>En stock</th><th>État</th><th><span className="sr-only">Action</span></th></tr></thead>
-        <tbody>{visible.map(product => {
-          const quantity = summary.quantities.get(product.id) ?? 0;
-          return <tr key={product.id}><th scope="row">{product.name}</th><td>{money(product.price)}</td><td className="number">{quantity}</td>
-            <td><span className={'badge ' + (quantity <= product.threshold ? 'low' : '')}>{quantity === 0 ? 'Épuisé' : quantity <= product.threshold ? 'Stock bas' : 'Disponible'}</span></td>
-            <td><button aria-label={'Ajuster le stock de ' + product.name} onClick={() => setForm({ type: 'movement', product })}>Ajuster</button></td></tr>;
-        })}</tbody>
-      </table></div> : <p className="empty">{filter ? 'Aucun produit trouvé.' : 'Ajoute un produit pour commencer.'}</p>}
-    </section>
-  </>;
-}
-
-function MovementForm({ product, save, close }) {
-  const [type, setType] = useState('entry');
-  return <form className="inline-form" onSubmit={event => {
-    event.preventDefault();
-    const value = new FormData(event.currentTarget).get('value');
-    if (save(state => inventoryMovement(state, { productId: product.id, type, value }), 'Stock mis à jour.')) close();
-  }}>
-    <strong>{product.name}</strong>
-    <label>Mouvement<select value={type} onChange={event => setType(event.target.value)}>
-      <option value="entry">Entrée / fournée</option><option value="loss">Perte / invendu jeté</option><option value="adjustment">Correction d’inventaire</option>
-    </select></label>
-    <label>{type === 'adjustment' ? 'Quantité réellement en stock' : 'Quantité'}<input name="value" type="number" min={type === 'adjustment' ? 0 : 1} max="999999" required /></label>
-    <button className="primary">Valider</button><button type="button" onClick={close}>Annuler</button>
-  </form>;
-}
-
-function Sales({ data, summary, save }) {
-  const [mode, setMode] = useState('additional');
-  const [values, setValues] = useState({});
-  const preview = data.products.reduce((total, product) => {
-    const value = values[product.id];
-    if (!value) return total;
-    const sold = summary.sales.get(product.id)?.units ?? 0;
-    const quantity = Number(value) - (mode === 'total' ? sold : 0);
-    return total + Math.max(0, quantity) * product.price;
-  }, 0);
-  if (!data.products.length) return <p className="panel empty">Ajoute d’abord tes produits dans l’onglet Stock.</p>;
-  return <form className="panel" onSubmit={event => {
-    event.preventDefault();
-    if (save(state => saleBatch(state, values, mode), 'Ventes enregistrées. Le stock a été mis à jour.')) setValues({});
-  }}>
-    <fieldset className="mode"><legend>Mode de saisie</legend>
-      {[['additional', 'Au fil du service'], ['total', 'Total de la journée']].map(([id, title]) =>
-        <label key={id}><input type="radio" name="mode" checked={mode === id} onChange={() => { setMode(id); setValues({}); }} />{title}</label>
-      )}
-    </fieldset>
-    <p className="form-help">{mode === 'total'
-      ? 'Saisis le total vendu par produit. Les quantités déjà enregistrées sont déduites automatiquement.'
-      : 'Saisis les nouvelles quantités vendues depuis ta dernière saisie.'} Laisse les autres champs vides.</p>
+  const visible = products.filter(product => matches(product, search));
+  return <section className="panel">
+    <div className="toolbar">
+      <Search value={search} setValue={setSearch} />
+      <button onClick={() => setForm({ action: 'product' })}>Ajouter un article</button>
+    </div>
+    {form && <StockForm key={form.action + (form.product?.id ?? '')} form={form} save={save} close={() => setForm(null)} />}
     <div className="table-wrap"><table>
-      <thead><tr><th>Produit</th><th>Prix</th><th>En stock</th><th>Déjà vendu</th><th>{mode === 'total' ? 'Total vendu' : 'À ajouter'}</th></tr></thead>
-      <tbody>{data.products.map(product => {
-        const sold = summary.sales.get(product.id)?.units ?? 0;
-        const stock = summary.quantities.get(product.id) ?? 0;
-        return <tr key={product.id}><th scope="row">{product.name}</th><td>{money(product.price)}</td><td>{stock}</td><td>{sold}</td>
-          <td><input className="quantity" type="number" inputMode="numeric" min={mode === 'total' ? sold : 0}
-            max={Math.min(999999, stock + (mode === 'total' ? sold : 0))} step="1"
-            aria-label={(mode === 'total' ? 'Total vendu : ' : 'Quantité à ajouter : ') + product.name}
-            value={values[product.id] ?? ''} placeholder="—"
-            onChange={event => setValues({ ...values, [product.id]: event.target.value })} /></td></tr>;
-      })}</tbody>
+      <thead><tr><th>Article</th><th>Réserve</th><th>Boutique</th><th>Prix de vente</th><th>Actions</th></tr></thead>
+      <tbody>{visible.map(product => <tr key={product.id}>
+        <th scope="row">{product.name}</th>
+        <td>{formatQuantity(summary.reserve.get(product.id) ?? 0, product)}</td>
+        <td>{formatQuantity(summary.shop.get(product.id) ?? 0, product)}</td>
+        <td>{product.price === null ? '—' : money(product.price)}</td>
+        <td><div className="row-actions">
+          <button onClick={() => setForm({ action: 'inventory', product })}>Ajuster</button>
+          {product.unit === 'pièce' && <button onClick={() => setForm({ action: 'price', product })}>Prix</button>}
+        </div></td>
+      </tr>)}</tbody>
     </table></div>
-    <div className="toolbar sales-footer"><span>Montant à enregistrer <strong>{money(preview)}</strong></span><button className="primary">Valider les ventes</button></div>
+    {!visible.length && <p className="empty">Aucun article trouvé.</p>}
+  </section>;
+}
+
+function StockForm({ form, save, close }) {
+  const { action, product } = form;
+  return <form className="inline-form" onSubmit={async event => {
+    event.preventDefault();
+    const fields = Object.fromEntries(new FormData(event.currentTarget));
+    if (await save(action, { ...fields, productId: product?.id }, 'Article ou stock mis à jour.')) close();
+  }}>
+    {product && <strong>{product.name}</strong>}
+    {action === 'product' && <>
+      <label>Nom<input name="name" required maxLength={100} /></label>
+      <label>Unité<select name="unit"><option value="pièce">Pièce</option><option value="kg">Kg</option><option value="L">Litre</option></select></label>
+    </>}
+    {action === 'price' && <label>Prix en euros par pièce<input name="price" inputMode="decimal"
+      placeholder="Sans prix si vide" defaultValue={product.price === null ? '' : (product.price / 100).toFixed(2)} /></label>}
+    {action === 'inventory' && <>
+      <label>Emplacement<select name="location"><option value="reserve">Réserve</option><option value="shop">Boutique</option></select></label>
+      <label>Opération<select name="type"><option value="adjustment">Fixer le stock compté</option><option value="entry">Ajouter au stock</option><option value="loss">Déclarer une perte</option></select></label>
+      <label>Quantité ({product.unit})<input name="quantity" inputMode={product.unit === 'pièce' ? 'numeric' : 'decimal'} required /></label>
+    </>}
+    <button className="primary">Enregistrer</button><button type="button" onClick={close}>Annuler</button>
   </form>;
 }
 
-function Report({ data, today }) {
+const batchLabels = {
+  reception: ['Quantité reçue', 'Valider la réception', 'Réception enregistrée.'],
+  transfer: ['Quantité à sortir', 'Valider la sortie', 'Sortie vers la boutique enregistrée.'],
+  sale: ['Quantité vendue', 'Valider les ventes', 'Ventes enregistrées.'],
+};
+
+function Batch({ action, products, summary, save, day }) {
+  const [search, setSearch] = useState('');
+  const [values, setValues] = useState({});
+  const [reference, setReference] = useState('');
+  const [mode, setMode] = useState('additional');
+  const [label, submit, success] = batchLabels[action];
+  const sale = action === 'sale';
+  const visible = products.filter(product => matches(product, search));
+  const filled = Object.values(values).filter(Boolean).length;
+  if (!products.length && sale) return <p className="panel empty">Renseigne le prix de vente d’un article dans Stock, puis transfère-le en boutique.</p>;
+
+  return <form className="panel" onSubmit={async event => {
+    event.preventDefault();
+    if (await save(action, { values, reference, mode, day }, success)) {
+      setValues({});
+      setReference('');
+    }
+  }}>
+    <div className="toolbar">
+      <Search value={search} setValue={setSearch} />
+      {action === 'reception' && <label>Référence du bon (facultative)<input maxLength={80}
+        value={reference} onChange={event => setReference(event.target.value)} /></label>}
+      {sale && <label>Mode de saisie<select value={mode} onChange={event => { setMode(event.target.value); setValues({}); }}>
+        <option value="additional">Au fil du service</option><option value="total">Total de la journée</option>
+      </select></label>}
+    </div>
+    {action === 'reception' && <p className="form-help">Saisis directement les pièces, kilos ou litres reçus. Deux colis de 5 kg donnent 10 kg.</p>}
+    {sale && mode === 'total' && <p className="form-help">Les ventes déjà enregistrées aujourd’hui sont déduites du total saisi.</p>}
+    <div className="table-wrap"><table>
+      <thead><tr><th>Article</th><th>{sale ? 'En boutique' : 'En réserve'}</th>
+        {sale && <><th>Prix</th><th>Déjà vendu</th></>}<th>{sale && mode === 'total' ? 'Total vendu' : label}</th></tr></thead>
+      <tbody>{visible.map(product => <tr key={product.id}>
+        <th scope="row">{product.name}</th>
+        <td>{formatQuantity((sale ? summary.shop : summary.reserve).get(product.id) ?? 0, product)}</td>
+        {sale && <><td>{money(product.price)}</td><td>{summary.sales.get(product.id)?.units ?? 0}</td></>}
+        <td><input className="quantity" inputMode={product.unit === 'pièce' ? 'numeric' : 'decimal'}
+          aria-label={label + ' — ' + product.name + ' (' + product.unit + ')'}
+          value={values[product.id] ?? ''} onChange={event => setValues({ ...values, [product.id]: event.target.value })} /> {product.unit}</td>
+      </tr>)}</tbody>
+    </table></div>
+    {!visible.length && <p className="empty">Aucun article trouvé.</p>}
+    <div className="toolbar sales-footer"><span>{filled} article(s) saisi(s)</span><button className="primary" disabled={!filled}>{submit}</button></div>
+  </form>;
+}
+
+function History({ data }) {
   const [selected, setSelected] = useState('');
-  const day = selected || today;
-  const { sales, revenue, units, losses } = summarize(data, day);
-  const productNames = new Map(data.products.map(product => [product.id, product.name]));
+  const day = selected || data.today;
+  const { sales, revenue, units } = summarize(data, day);
+  const products = new Map(data.products.map(product => [product.id, product]));
   const movements = data.movements.filter(movement => movement.day === day).reverse();
   return <>
-    <div className="report-date"><label>Journée<input type="date" value={day} max={today} onChange={event => setSelected(event.target.value)} /></label></div>
-    <Metrics items={[['Chiffre d’affaires', money(revenue)], ['Unités vendues', units], ['Unités perdues', losses]]} />
-    <section className="panel">
-      <div className="toolbar"><h2>Ventes par produit</h2></div>
-      {sales.size ? <div className="table-wrap"><table>
-        <thead><tr><th>Produit</th><th>Unités vendues</th><th>Chiffre d’affaires</th></tr></thead>
-        <tbody>{[...sales].map(([id, sale]) => <tr key={id}><th scope="row">{productNames.get(id)}</th><td>{sale.units}</td><td>{money(sale.revenue)}</td></tr>)}</tbody>
-      </table></div> : <p className="empty">Aucune vente enregistrée pour cette journée.</p>}
-    </section>
-    <section className="panel">
-      <div className="toolbar"><h2>Mouvements de stock</h2></div>
-      {movements.length ? <div className="table-wrap"><table>
-        <thead><tr><th>Heure</th><th>Produit</th><th>Mouvement</th><th>Quantité</th></tr></thead>
-        <tbody>{movements.map((movement, index) => <tr key={index}><td>{timeLabel(movement.time)}</td><th scope="row">{productNames.get(movement.productId)}</th><td>{labels[movement.type]}</td><td>{movement.quantity > 0 ? '+' : ''}{movement.quantity}</td></tr>)}</tbody>
-      </table></div> : <p className="empty">Aucun mouvement pour cette journée.</p>}
+    <div className="report-date"><label>Journée<input type="date" value={day} max={data.today} onChange={event => setSelected(event.target.value)} /></label></div>
+    <div className="metrics"><div className="metric"><span>Chiffre d’affaires</span><strong>{money(revenue)}</strong></div>
+      <div className="metric"><span>Pièces vendues</span><strong>{units}</strong></div></div>
+    {sales.size > 0 && <section className="panel">
+      <div className="toolbar"><h2>Ventes par article</h2></div>
+      <div className="table-wrap"><table><thead><tr><th>Article</th><th>Pièces vendues</th><th>Chiffre d’affaires</th></tr></thead>
+        <tbody>{[...sales].map(([id, sale]) => <tr key={id}><th scope="row">{products.get(id)?.name}</th>
+          <td>{sale.units}</td><td>{money(sale.revenue)}</td></tr>)}</tbody></table></div>
+    </section>}
+    <section className="panel"><div className="toolbar"><h2>Mouvements du jour</h2></div>
+      {!movements.length ? <p className="empty">Aucun mouvement pour cette journée.</p> :
+        <div className="table-wrap"><table><thead><tr><th>Heure</th><th>Article</th><th>Opération</th><th>Emplacement</th><th>Quantité</th><th>Bon</th></tr></thead>
+          <tbody>{movements.map((item, index) => <tr key={index}><td>{timeLabel.format(new Date(item.time))}</td>
+            <th scope="row">{products.get(item.productId)?.name}</th><td>{labels[item.type]}</td>
+            <td>{item.type === 'transfer' ? 'Réserve → Boutique' : item.location === 'shop' ? 'Boutique' : 'Réserve'}</td>
+            <td>{item.quantity > 0 ? '+' : ''}{formatQuantity(item.quantity, products.get(item.productId))}</td>
+            <td>{item.reference || '—'}</td></tr>)}</tbody></table></div>}
     </section>
   </>;
 }

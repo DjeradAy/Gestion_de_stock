@@ -76,3 +76,8 @@ label { display: grid; gap: 5px; font-weight: 600; }
   th, td { padding-inline: 10px; }
   .toolbar { padding-inline: 12px; }
 }
+
+.screen { min-width: 0; border: 0; padding: 0; margin: 0; }
+.header-inner nav { flex-wrap: wrap; }
+.row-actions { display: flex; gap: 6px; }
+button:disabled { opacity: .6; cursor: default; }
